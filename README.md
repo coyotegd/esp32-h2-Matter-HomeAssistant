@@ -5,10 +5,10 @@ ESP32-H2 Matter over Thread RGB light, with planned LD1125H mmWave presence sens
 **Hardware:**
 - ESP32-H2 Super Mini (4 MB flash)
 - WS2812 RGB LED — GPIO8 (RMT)
-- BOOT button — GPIO9 (active-low, toggle / 5 s factory reset)
+- BOOT button — GPIO9 (active-low, colour cycle / 5 s factory reset)
 - GL-S200 Thread Border Router → Home Assistant (Matter integration)
 
-**Current state:** RGB `extended_color_light` Matter endpoint over Thread. LD1125H occupancy sensor not yet integrated.
+**Current state:** RGB `extended_color_light` Matter endpoint over Thread. Boot button short press cycles white → blue → red → yellow → off. LD1125H occupancy sensor not yet integrated.
 
 ---
 
@@ -22,9 +22,13 @@ sdkconfig.defaults        — Shared Kconfig defaults
 sdkconfig.defaults.esp32h2 — H2-specific Kconfig (Thread, no WiFi)
 main/
   app_main.cpp            — Matter node + endpoint setup, event callbacks
-  app_driver.cpp          — LED driver dispatch, button init
-  app_priv.h              — Driver API declarations, pin/range macros
   CMakeLists.txt
+components/
+  app_driver/
+    app_driver.cpp        — LED driver dispatch, button colour-cycle logic
+    include/
+      app_driver.h        — Driver API declarations, pin/range macros
+    CMakeLists.txt
 ```
 
 ---
@@ -195,9 +199,11 @@ Subsequent builds are fast thanks to ccache (`IDF_CCACHE_ENABLE=1` is set in `bu
 
 | Test | Expected |
 |------|----------|
-| Toggle on/off | WS2812 on GPIO8 turns on/off |
+| Button short press | LED cycles white → blue → red → yellow → off |
+| Button long press ≥5 s | Factory reset (NVS erased, BLE commissioning reopens) |
+| Toggle on/off from HA | WS2812 on GPIO8 turns on/off |
 | Brightness slider | LED dims/brightens |
-| Color temperature | LED shifts warm/cool |
+| Colour picker | LED changes hue/saturation |
 | Color picker | LED changes colour |
 | Power-cycle | Light restores last state from NVS |
 | Hold BOOT 5 s | Factory reset — device re-opens BLE commissioning |
