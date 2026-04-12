@@ -1,0 +1,21 @@
+CONFIG_IDF_TARGET="esp32h2"
+
+# Enable OpenThread (Thread is the only network interface on ESP32-H2)
+CONFIG_OPENTHREAD_ENABLED=y
+CONFIG_OPENTHREAD_SRP_CLIENT=y
+CONFIG_OPENTHREAD_LOG_LEVEL_DYNAMIC=n
+CONFIG_OPENTHREAD_LOG_LEVEL_NOTE=y
+CONFIG_OPENTHREAD_CLI=n
+
+# Disable lwIP IPv6 autoconfig (OpenThread manages IPv6 addresses)
+CONFIG_LWIP_IPV6_AUTOCONFIG=n
+
+# LwIP config for OpenThread
+CONFIG_LWIP_IPV6_NUM_ADDRESSES=8
+CONFIG_LWIP_MULTICAST_PING=y
+
+# Use full mDNS (not minimal) — required for Thread/Matter discovery
+CONFIG_USE_MINIMAL_MDNS=n
+
+# Disable WiFi station (ESP32-H2 is Thread-only)
+CONFIG_ENABLE_WIFI_STATION=n

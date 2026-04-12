@@ -1,0 +1,8 @@
+# ESP-IDF build output
+build/
+
+# Generated sdkconfig (project-local overrides; defaults are tracked instead)
+sdkconfig
+
+# Component manager downloads (reproducible via idf_component.yml / lock file)
+managed_components/
