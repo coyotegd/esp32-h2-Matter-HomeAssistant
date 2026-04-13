@@ -2,34 +2,56 @@
 
 ESP32-H2 Matter over Thread RGB light, with planned LD1125H mmWave presence sensor integration.
 
-**Hardware:**
+| Thread Role | Full Name | Example |
+| --- | --- | --- |
+| **MTD** | Minimal Thread Device (sleepy, battery-powered) | PIR sensor |
+| **FTD** | Full Thread Device (router-capable, mains-powered) | LD1125H ← this device |
+
+## Hardware
+
 - ESP32-H2 Super Mini (4 MB flash)
 - WS2812 RGB LED — GPIO8 (RMT)
 - BOOT button — GPIO9 (active-low, colour cycle / 5 s factory reset)
 - GL-S200 Thread Border Router → Home Assistant (Matter integration)
 
-**Current state:** RGB `extended_color_light` Matter endpoint over Thread. Boot button short press cycles white → blue → red → yellow → off. LD1125H occupancy sensor not yet integrated.
+## Current state
+
+RGB `extended_color_light` Matter endpoint over Thread. Boot button short press cycles white → blue → red → yellow → off. After each button press the full colour state (ColorMode, CurrentHue, CurrentSaturation, CurrentLevel, OnOff) is synced to the Matter data model so HA subscriptions see the correct colour in real time. LD1125H occupancy sensor not yet integrated.
 
 ---
 
 ## Project structure
 
-```
+```text
 build.sh                  — Safe build/flash/monitor wrapper (see below)
 CMakeLists.txt            — Top-level CMake (esp-matter example style)
 partitions.csv            — Custom partition table (4 MB, dual OTA)
 sdkconfig.defaults        — Shared Kconfig defaults
 sdkconfig.defaults.esp32h2 — H2-specific Kconfig (Thread, no WiFi)
+include/
+  CHIPProjectConfig.h     — Device identity overrides (vendor name, product name, hardware version)
 main/
   app_main.cpp            — Matter node + endpoint setup, event callbacks
   CMakeLists.txt
 components/
   app_driver/
-    app_driver.cpp        — LED driver dispatch, button colour-cycle logic
+    app_driver.cpp        — LED driver dispatch, button colour-cycle logic, Matter colour-state sync
     include/
       app_driver.h        — Driver API declarations, pin/range macros
     CMakeLists.txt
 ```
+
+### Device identity (Home Assistant labels)
+
+The vendor name, product name, and hardware version shown in Home Assistant come from `include/CHIPProjectConfig.h`. This file overrides the CHIP SDK defaults (`TEST_VENDOR`, `TEST_PRODUCT`, `TEST_VERSION`) and is referenced by `CONFIG_CHIP_PROJECT_CONFIG` in `sdkconfig.defaults`.
+
+```c
+#define CHIP_DEVICE_CONFIG_DEVICE_VENDOR_NAME    "Kenneth"
+#define CHIP_DEVICE_CONFIG_DEVICE_PRODUCT_NAME   "S Mini H2 LD1125H"
+#define CHIP_DEVICE_CONFIG_DEFAULT_DEVICE_HARDWARE_VERSION_STRING "Super Mini H2"
+```
+
+After changing these values, delete `build/esp-idf/chip/src` and `build/esp-idf/chip/lib` to force a CHIP library rebuild, then build, flash, and re-commission the device in HA for the new names to appear.
 
 ---
 
@@ -43,7 +65,8 @@ It's a cross-platform C++ codebase jointly developed by Apple, Google, Amazon, a
 **2. This complexity doesn't exist in normal ESP32/S3 projects**
 A typical ESP-IDF workflow is: clone IDF, run `install.sh`, build. Done. Matter adds: esp-matter on top of IDF, connectedhomeip with its own nested submodules (some hundreds of MB), CIPD bootstrapping (~60 min on first run), and a full host-tools compilation step before you can even start building firmware.
 
-**3. The payoff once it's working**
+### 3. The payoff once it's working
+
 - **Ecosystem-neutral:** any Matter controller (Home Assistant, Apple Home, Google Home, Alexa) controls the device with no custom integrations or cloud accounts.
 - **Thread mesh networking:** no WiFi dependency — reliable connectivity for sensors like the LD1125H, with automatic mesh healing.
 - **Standard OTA:** firmware updates work the same way across all Matter devices.
@@ -107,12 +130,14 @@ bash install.sh
 ```
 
 **What this does:**
+
 1. **CIPD bootstrap** — downloads the Chrome Infrastructure Package Deployment tool (~15 MB from Google servers). On first run this stage prints `Setting up CIPD package manager...` and can take **45–60 minutes** regardless of connection speed. This is a known CIPD issue — it is not your internet connection. It only happens once; subsequent runs take ~3 seconds.
 2. **Python environment** — sets up the Matter Python venv (~3 min)
 3. **Host tools** — compiles `chip-tool`, `gn`, and other CHIP host binaries via ninja (~5 min)
 
 **Expected final output:**
-```
+
+```text
 [581/581] ld ./chip-tool
 Host tools built at: .../connectedhomeip/out/host
 ```
@@ -120,7 +145,8 @@ Host tools built at: .../connectedhomeip/out/host
 The `pip install --upgrade pip` notice and the `error: externally-managed-environment` at the very end are harmless — that final step tries to install Python bindings into the system Python after exiting the Matter venv. It does not affect firmware builds.
 
 **`gn` location after install:**
-```
+
+```text
 ~/esp/esp-matter/connectedhomeip/connectedhomeip/.environment/cipd/packages/pigweed/gn
 ```
 
@@ -132,11 +158,12 @@ The `pip install --upgrade pip` notice and the `error: externally-managed-enviro
 
 VS Code auto-activates a Python virtual environment (conda or a workspace venv) in every new terminal. ESP-IDF's `export.sh` refuses to run inside a venv it did not create:
 
-```
+```text
 ERROR: This script was called from a virtual environment, can not create a virtual environment again
 ```
 
 `build.sh` handles this by:
+
 1. Detecting and deactivating any foreign venv (conda or `VIRTUAL_ENV`)
 2. Sourcing `esp-idf/export.sh`
 3. Sourcing `esp-matter/export.sh` (adds `gn`, `ESP_MATTER_PATH`, etc.)
@@ -144,6 +171,7 @@ ERROR: This script was called from a virtual environment, can not create a virtu
 5. Running the requested `idf.py` action
 
 **Usage:**
+
 ```bash
 ./build.sh              # build (default)
 ./build.sh build
@@ -174,45 +202,112 @@ Subsequent builds are fast thanks to ccache (`IDF_CCACHE_ENABLE=1` is set in `bu
 
 ---
 
-## Commissioning with Home Assistant via GL-S200
+## Commissioning
 
-### Prerequisites
+Two commissioning paths are supported: `chip-tool` from the command line (verified working), and the Home Assistant UI via phone.
+
+Default pairing credentials (test DAC, VID `0xFFF1` / PID `0x8000`):
+
+- Discriminator: **3840**
+- Passcode: **20202021**
+- Manual code: **`34970112332`**
+
+The BLE commissioning window is open for **300 seconds** after boot. If it expires, unplug and replug USB to reopen it.
+
+---
+
+### Option A — chip-tool (command line, verified)
+
+Install chip-tool:
+
+```bash
+sudo snap install chip-tool
+```
+
+Get your Thread Active Dataset hex string from the GL-S200 border router (HA → GL-S200 device page → Thread tab, or use the OpenThread Border Router web UI at `http://gl-s200.local`).
+
+Commission:
+
+```bash
+chip-tool pairing ble-thread 1 \
+  hex:<THREAD_DATASET_HEX> \
+  20202021 \
+  3840
+```
+
+Replace `<THREAD_DATASET_HEX>` with the full TLV hex from your border router. `chip-tool` uses your host's Bluetooth radio to reach the device.
+
+**Expected outcome:** commissioning log ends with:
+
+```text
+[CTL] Commissioning complete for node ID 0x0000000000000001: success
+[TOO] Device commissioning completed with success
+```
+
+After commissioning, control the device:
+
+```bash
+# Toggle on/off
+chip-tool onoff toggle 1 1
+
+# Set brightness (0–254)
+chip-tool levelcontrol move-to-level 128 0 0 0 1 1
+
+# Set hue/saturation
+chip-tool colorcontrol move-to-hue-and-saturation 170 254 0 0 0 1 1
+```
+
+---
+
+### Option B — Home Assistant via GL-S200
+
+#### Prerequisites
+
 - GL-S200 Thread Border Router already added to HA as a Matter device
 - HA Matter integration installed and running
 - HA Companion app on a phone/tablet on the same network as HA
 
-### Steps
+#### Important: use the manual pairing code, not QR
 
-1. Unplug the USB cable, wait 2 seconds, replug — the green LED starts fast blinking (BLE commissioning window open, 300 s timer)
-2. On your **desktop or NAS browser**: HA web UI → Settings → Devices & Services → + Add Integration → Matter (BETA) → Add Matter device
-3. HA displays a **QR code image** on screen
-4. On your **phone** (HA Companion app): scan the QR code shown on the HA web UI — do NOT try to scan the QR from the serial monitor directly, and do NOT start commissioning from the phone app alone (it won't show the QR correctly)
-5. Keep your phone within 30 cm of the ESP32-H2 board — the phone is the BLE radio that talks to the board
-6. HA handles the Thread credential handoff via the GL-S200 border router
-7. The device joins the Thread mesh and appears in HA as **"Color Light"**
+The QR-code flow in HA is unreliable for DIY Matter devices:
+- HA web UI shows a QR on screen, but it is an HA-generated QR — **not** the device's Matter QR code.
+- Scanning it from the phone companion app often fails silently or gets stuck at "Searching for device."
+- The serial monitor prints a QR code too, but it's a text-art QR that phone cameras struggle to read.
+- Starting commissioning from the phone app alone (without the web UI) skips the Thread credential handoff entirely.
 
-> The BLE commissioning window is open for **300 seconds** after boot (green LED blinking). If it expires, unplug and replug the USB to reopen it.
+**What actually works:** enter the **manual pairing code** directly.
 
-> The default manual pairing code is **`34970112332`** (discriminator 3840, passcode 20202021) if you need to enter it manually instead of scanning.
+#### Steps
+
+1. Power-cycle the board (unplug USB, wait 2 s, replug) — BLE commissioning window opens for 300 s
+2. On your **desktop/NAS browser**: HA web UI → Settings → Devices & Services → + Add Integration → Matter (BETA) → Add Matter device
+3. HA shows a QR code on screen — **ignore it** and click **"More options"** or the link that says "Use code"
+4. Enter the manual pairing code: **`34970112332`**
+5. On your **phone** (HA Companion app): HA will prompt the phone to perform BLE commissioning — keep the phone within 30 cm of the ESP32-H2 board
+6. HA handles the Thread credential handoff via the GL-S200 border router automatically
+7. The device joins the Thread mesh and appears in HA
+
+> **Tip:** If commissioning fails or times out, factory-reset the board (hold BOOT button ≥ 5 s), power-cycle, and try again. The 300 s BLE window is strict — if it expires, you must power-cycle to reopen it.
+
+---
 
 ### Validation checklist
 
 | Test | Expected |
-|------|----------|
+| ------ | ---------- |
 | Button short press | LED cycles white → blue → red → yellow → off |
+| Button short press (HA view) | HA tile updates colour/state in real time |
 | Button long press ≥5 s | Factory reset (NVS erased, BLE commissioning reopens) |
 | Toggle on/off from HA | WS2812 on GPIO8 turns on/off |
 | Brightness slider | LED dims/brightens |
 | Colour picker | LED changes hue/saturation |
-| Color picker | LED changes colour |
 | Power-cycle | Light restores last state from NVS |
-| Hold BOOT 5 s | Factory reset — device re-opens BLE commissioning |
 
 ### Matter shell commands (serial monitor)
 
 With `CONFIG_ENABLE_CHIP_SHELL=y` the serial console accepts Matter commands:
 
-```
+```text
 matter esp log level 4          # verbose logging
 matter onboardingcodes nfc      # reprint pairing codes
 matter config                   # show node/fabric info
@@ -223,7 +318,7 @@ matter config                   # show node/fabric info
 ## Partition layout
 
 | Name | Type | Size | Purpose |
-|------|------|------|---------|
+| ------ | ------ | ------ | --------- |
 | esp_secure_cert | custom | 8 KB | DAC certificate (encrypted) |
 | nvs | data/nvs | 48 KB | Matter attributes, fabric storage |
 | nvs_keys | data/nvs_keys | 4 KB | NVS encryption keys |
@@ -238,11 +333,13 @@ matter config                   # show node/fabric info
 ## Planned: LD1125H mmWave presence sensor
 
 The LD1125H outputs ASCII lines over UART at 115200 baud:
+
 - `occ` — movement detected
 - `unm` — stationary presence detected
 - (silence) — no presence
 
 **Planned integration:**
+
 - UART1 on GPIO2 (RX) / GPIO3 (TX) — free pins on the H2 Super Mini
 - Second Matter endpoint: `OccupancySensing` cluster
 - Re-enable `CONFIG_SUPPORT_OCCUPANCY_SENSING_CLUSTER=y` in `sdkconfig.defaults`

@@ -211,6 +211,29 @@ extern "C" void app_main()
     light_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Light created with endpoint_id %d", light_endpoint_id);
 
+    /* extended_color_light adds XY + CT features but NOT Hue/Saturation.
+     * The WS2812 is RGB-only (no white channel) so CT is meaningless and
+     * causes HA to show a second colour-picker.  Add the HS feature to
+     * create CurrentHue/CurrentSaturation attributes and commands, then
+     * override FeatureMap + ColorCapabilities to drop the CT bit. */
+    cluster_t *color_cluster = cluster::get(endpoint, ColorControl::Id);
+    cluster::color_control::feature::hue_saturation::config_t hs_cfg;
+    hs_cfg.current_hue        = DEFAULT_HUE;
+    hs_cfg.current_saturation = DEFAULT_SATURATION;
+    cluster::color_control::feature::hue_saturation::add(color_cluster, &hs_cfg);
+
+    /* Now FeatureMap = HS|XY|CT (0x19) and ColorCapabilities = HS|XY|CT.
+     * Strip the CT bit so HA sees only one colour wheel. */
+    esp_matter_attr_val_t cap_val;
+    cap_val = esp_matter_bitmap16(0x0009);   /* HS (0x01) | XY (0x08) */
+    attribute::set_val(light_endpoint_id, ColorControl::Id,
+                       ColorControl::Attributes::ColorCapabilities::Id,
+                       &cap_val, false);
+    cap_val = esp_matter_bitmap32(0x00000009);
+    attribute::set_val(light_endpoint_id, ColorControl::Id,
+                       chip::app::Clusters::Globals::Attributes::FeatureMap::Id,
+                       &cap_val, false);
+
     /* Mark attributes that change rapidly as deferred-persistence so they
      * are not written to NVS on every small step */
     attribute_t *attr;
@@ -228,6 +251,14 @@ extern "C" void app_main()
 
     attr = attribute::get(light_endpoint_id, ColorControl::Id,
                           ColorControl::Attributes::ColorTemperatureMireds::Id);
+    attribute::set_deferred_persistence(attr);
+
+    attr = attribute::get(light_endpoint_id, ColorControl::Id,
+                          ColorControl::Attributes::CurrentHue::Id);
+    attribute::set_deferred_persistence(attr);
+
+    attr = attribute::get(light_endpoint_id, ColorControl::Id,
+                          ColorControl::Attributes::CurrentSaturation::Id);
     attribute::set_deferred_persistence(attr);
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD

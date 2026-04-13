@@ -13,6 +13,8 @@
 #include <esp_matter.h>
 #include <app_driver.h>
 #include <common_macros.h>
+#include <app/reporting/reporting.h>
+#include <platform/PlatformManager.h>
 
 /* Device HAL — provided by esp32h2_devkit_c device layer */
 #include <device.h>
@@ -24,6 +26,84 @@ using namespace esp_matter;
 
 static const char *TAG = "app_driver";
 extern uint16_t light_endpoint_id;
+
+/* --------------------------------------------------------------------------
+ * Matter-thread state push — all attribute updates happen in one callback
+ * so the subscription engine sees everything atomically.
+ * -------------------------------------------------------------------------- */
+struct matter_state_t {
+    bool     on;
+    bool     update_color;   /* false = only push on/off + level */
+    uint8_t  matter_level;   /* 0-254 */
+    uint8_t  matter_hue;     /* 0-254 */
+    uint8_t  matter_sat;     /* 0-254 */
+};
+
+/* Heap-allocated by the caller, freed here after use. */
+static void push_state_on_matter_thread(intptr_t arg)
+{
+    matter_state_t *s = reinterpret_cast<matter_state_t *>(arg);
+    esp_matter_attr_val_t val;
+
+    /* OnOff */
+    val = esp_matter_bool(s->on);
+    attribute::set_val(light_endpoint_id, OnOff::Id,
+                       OnOff::Attributes::OnOff::Id, &val, false);
+    MatterReportingAttributeChangeCallback(
+        (chip::EndpointId)light_endpoint_id,
+        (chip::ClusterId)OnOff::Id,
+        (chip::AttributeId)OnOff::Attributes::OnOff::Id);
+
+    if (s->on) {
+        /* CurrentLevel — nullable attribute, must use esp_matter_nullable_uint8 */
+        val = esp_matter_nullable_uint8(s->matter_level);
+        attribute::set_val(light_endpoint_id, LevelControl::Id,
+                           LevelControl::Attributes::CurrentLevel::Id, &val, false);
+        MatterReportingAttributeChangeCallback(
+            (chip::EndpointId)light_endpoint_id,
+            (chip::ClusterId)LevelControl::Id,
+            (chip::AttributeId)LevelControl::Attributes::CurrentLevel::Id);
+
+        if (s->update_color) {
+            /* ColorMode + EnhancedColorMode */
+            val = esp_matter_uint8(
+                (uint8_t)ColorControl::ColorMode::kCurrentHueAndCurrentSaturation);
+            attribute::set_val(light_endpoint_id, ColorControl::Id,
+                               ColorControl::Attributes::ColorMode::Id, &val, false);
+            MatterReportingAttributeChangeCallback(
+                (chip::EndpointId)light_endpoint_id,
+                (chip::ClusterId)ColorControl::Id,
+                (chip::AttributeId)ColorControl::Attributes::ColorMode::Id);
+
+            attribute::set_val(light_endpoint_id, ColorControl::Id,
+                               ColorControl::Attributes::EnhancedColorMode::Id, &val, false);
+            MatterReportingAttributeChangeCallback(
+                (chip::EndpointId)light_endpoint_id,
+                (chip::ClusterId)ColorControl::Id,
+                (chip::AttributeId)ColorControl::Attributes::EnhancedColorMode::Id);
+
+            /* CurrentHue */
+            val = esp_matter_uint8(s->matter_hue);
+            attribute::set_val(light_endpoint_id, ColorControl::Id,
+                               ColorControl::Attributes::CurrentHue::Id, &val, false);
+            MatterReportingAttributeChangeCallback(
+                (chip::EndpointId)light_endpoint_id,
+                (chip::ClusterId)ColorControl::Id,
+                (chip::AttributeId)ColorControl::Attributes::CurrentHue::Id);
+
+            /* CurrentSaturation */
+            val = esp_matter_uint8(s->matter_sat);
+            attribute::set_val(light_endpoint_id, ColorControl::Id,
+                               ColorControl::Attributes::CurrentSaturation::Id, &val, false);
+            MatterReportingAttributeChangeCallback(
+                (chip::EndpointId)light_endpoint_id,
+                (chip::ClusterId)ColorControl::Id,
+                (chip::AttributeId)ColorControl::Attributes::CurrentSaturation::Id);
+        }
+    }
+
+    free(s);
+}
 
 /* Store the last XY coordinates so both components are available when either
  * CurrentX or CurrentY is updated individually */
@@ -101,12 +181,21 @@ static const color_step_t s_color_cycle[] = {
 /* Starts at 0 (white) to match the boot state */
 static uint8_t s_color_step = 0;
 
+/* Brightness levels for double-click cycling (driver percent, 0-100) */
+static const uint8_t s_brightness_levels[] = {10, 30, 50, 75, 100};
+#define BRIGHTNESS_LEVEL_COUNT (sizeof(s_brightness_levels) / sizeof(s_brightness_levels[0]))
+static uint8_t s_brightness_idx = BRIGHTNESS_LEVEL_COUNT - 1; /* Start at 100% */
+
 static void app_driver_button_cycle_cb(void *arg, void *data)
 {
     s_color_step = (s_color_step + 1) % COLOR_CYCLE_COUNT;
     const color_step_t *step = &s_color_cycle[s_color_step];
+
+    /* Preserve current brightness across colour changes */
+    uint8_t bri_pct = s_brightness_levels[s_brightness_idx];
+
     ESP_LOGI(TAG, "Button cycle: step %u  on=%d  hue=%u°  sat=%u%%  bri=%u%%",
-             s_color_step, step->on, step->hue_deg, step->sat_pct, step->bri_pct);
+             s_color_step, step->on, step->hue_deg, step->sat_pct, bri_pct);
 
     /* --- 1. Drive the LED hardware directly (native units) ------------- */
     led_driver_handle_t led = (led_driver_handle_t)
@@ -115,43 +204,60 @@ static void app_driver_button_cycle_cb(void *arg, void *data)
     if (step->on) {
         led_driver_set_hue(led, step->hue_deg);
         led_driver_set_saturation(led, step->sat_pct);
-        led_driver_set_brightness(led, step->bri_pct);
+        led_driver_set_brightness(led, bri_pct);
     }
     led_driver_set_power(led, step->on);
 
-    /* --- 2. Sync the full Matter data model so HA sees correct state --- *
-     * Convert native driver units → Matter attribute range before update.  *
-     * attribute::update() fires PRE_UPDATE which re-drives the LED via the *
-     * remapping helpers — values are equivalent, so the second write is     *
-     * harmless and keeps the two paths in lockstep.                        */
-    esp_matter_attr_val_t val = esp_matter_bool(step->on);
-    attribute::update(light_endpoint_id, OnOff::Id,
-                      OnOff::Attributes::OnOff::Id, &val);
+    /* --- 2. Push full state to Matter thread in one atomic callback --- */
+    matter_state_t *ms = (matter_state_t *)calloc(1, sizeof(matter_state_t));
+    if (ms) {
+        ms->on           = step->on;
+        ms->update_color = step->on;
+        ms->matter_level = (uint8_t)((bri_pct * MATTER_BRIGHTNESS) / STANDARD_BRIGHTNESS);
+        ms->matter_hue   = (uint8_t)((step->hue_deg * MATTER_HUE) / STANDARD_HUE);
+        ms->matter_sat   = (uint8_t)((step->sat_pct * MATTER_SATURATION) / STANDARD_SATURATION);
+        chip::DeviceLayer::PlatformMgr().ScheduleWork(
+            push_state_on_matter_thread, (intptr_t)ms);
+    }
+}
 
-    if (step->on) {
-        /* Brightness: 0-100% → Matter 0-254 */
-        val = esp_matter_uint8(
-            (uint8_t)((step->bri_pct * MATTER_BRIGHTNESS) / STANDARD_BRIGHTNESS));
-        attribute::update(light_endpoint_id, LevelControl::Id,
-                          LevelControl::Attributes::CurrentLevel::Id, &val);
+/* Double-click callback — step brightness 10→30→50→75→100→10→…
+ * If the light is off, turns it on at the new level in the colour it was last
+ * showing (s_color_step is left unchanged so single-click continues correctly). */
+static void app_driver_button_brightness_cb(void *arg, void *data)
+{
+    s_brightness_idx = (s_brightness_idx + 1) % BRIGHTNESS_LEVEL_COUNT;
+    uint8_t bri_pct = s_brightness_levels[s_brightness_idx];
+    ESP_LOGI(TAG, "Button double-click: brightness → %u%%", bri_pct);
 
-        /* Colour mode — always hue/saturation from the button */
-        val = esp_matter_uint8(
-            (uint8_t)ColorControl::ColorMode::kCurrentHueAndCurrentSaturation);
-        attribute::update(light_endpoint_id, ColorControl::Id,
-                          ColorControl::Attributes::ColorMode::Id, &val);
+    led_driver_handle_t led = (led_driver_handle_t)
+        endpoint::get_priv_data(light_endpoint_id);
 
-        /* Hue: 0-360° → Matter 0-254 */
-        val = esp_matter_uint8(
-            (uint8_t)((step->hue_deg * MATTER_HUE) / STANDARD_HUE));
-        attribute::update(light_endpoint_id, ColorControl::Id,
-                          ColorControl::Attributes::CurrentHue::Id, &val);
+    led_driver_set_brightness(led, bri_pct);
 
-        /* Saturation: 0-100% → Matter 0-254 */
-        val = esp_matter_uint8(
-            (uint8_t)((step->sat_pct * MATTER_SATURATION) / STANDARD_SATURATION));
-        attribute::update(light_endpoint_id, ColorControl::Id,
-                          ColorControl::Attributes::CurrentSaturation::Id, &val);
+    /* If we were in the off step, turn the LED on and go to the white step */
+    bool was_off = (s_color_step == COLOR_CYCLE_COUNT - 1);
+    bool need_color = false;
+    const color_step_t *cur_step = &s_color_cycle[s_color_step];
+    if (was_off) {
+        s_color_step = 0;
+        cur_step = &s_color_cycle[0];
+        led_driver_set_hue(led, cur_step->hue_deg);
+        led_driver_set_saturation(led, cur_step->sat_pct);
+        led_driver_set_power(led, true);
+        need_color = true;
+    }
+
+    /* Push full state atomically on the Matter thread */
+    matter_state_t *ms = (matter_state_t *)calloc(1, sizeof(matter_state_t));
+    if (ms) {
+        ms->on           = true;
+        ms->update_color = need_color;
+        ms->matter_level = (uint8_t)((bri_pct * MATTER_BRIGHTNESS) / STANDARD_BRIGHTNESS);
+        ms->matter_hue   = (uint8_t)((cur_step->hue_deg * MATTER_HUE) / STANDARD_HUE);
+        ms->matter_sat   = (uint8_t)((cur_step->sat_pct * MATTER_SATURATION) / STANDARD_SATURATION);
+        chip::DeviceLayer::PlatformMgr().ScheduleWork(
+            push_state_on_matter_thread, (intptr_t)ms);
     }
 }
 
@@ -289,7 +395,12 @@ app_driver_handle_t app_driver_button_init()
         return NULL;
     }
 
-    iot_button_register_cb(handle, BUTTON_PRESS_DOWN, NULL,
+    /* Single click  → cycle colours / on-off
+     * Double click  → step brightness 20→40→60→80→100→20→…
+     * 5 s hold      → factory reset (registered by app_reset_button_register) */
+    iot_button_register_cb(handle, BUTTON_SINGLE_CLICK, NULL,
                            app_driver_button_cycle_cb, NULL);
+    iot_button_register_cb(handle, BUTTON_DOUBLE_CLICK, NULL,
+                           app_driver_button_brightness_cb, NULL);
     return (app_driver_handle_t)handle;
 }
