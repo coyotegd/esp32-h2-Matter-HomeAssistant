@@ -9,10 +9,39 @@ ESP32-H2 Matter over Thread RGB light, with planned LD1125H mmWave presence sens
 
 ## Hardware
 
-- ESP32-H2 Super Mini (4 MB flash)
+- ESP32-H2 Super Mini (4 MB flash, 11/16″ × 7/8″)
 - WS2812 RGB LED — GPIO8 (RMT)
-- BOOT button — GPIO9 (active-low, colour cycle / 5 s factory reset)
+- RST button — hardware reset (no GPIO, directly resets the chip)
+- BOOT button — GPIO9 (active-low: colour cycle, brightness step, factory reset)
 - GL-S200 Thread Border Router → Home Assistant (Matter integration)
+
+<p align="center">
+  <img src="docs/s_min_fnt.jpg" alt="ESP32-H2 Super Mini front" height="300" />
+  &nbsp;&nbsp;
+  <img src="docs/S_min_bk.jpg" alt="ESP32-H2 Super Mini back" height="300" />
+</p>
+
+## Board buttons
+
+The Super Mini has two physical buttons: **RST** (reset) and **BOOT** (GPIO9).
+
+### RST button (hardware reset)
+
+Performs a hard reset of the ESP32-H2 — equivalent to power cycling. The chip restarts, re-reads NVS, and resumes normal operation. This does **not** erase any data — the light restores its last colour/brightness state and remains commissioned on the Thread network.
+
+Use RST when the board is unresponsive or after flashing new firmware without the `monitor` step.
+
+### BOOT button (GPIO9)
+
+| Action | Behaviour |
+| --- | --- |
+| **Single press** | Cycle LED colour: white → blue → red → yellow → off → white → … |
+| **Double press** | Step brightness: 10% → 30% → 50% → 75% → 100% → 10% → … If the LED is off, it turns on at the new brightness in the last-used colour (white on first use). |
+| **Hold ≥ 5 seconds** | Factory reset — erases NVS (all Matter fabrics, stored attributes, commissioning state). The LED state is lost. After release the board restarts and reopens the BLE commissioning window for 300 seconds. You must re-commission in Home Assistant. |
+
+All button actions update the Matter data model atomically so Home Assistant sees the changes in real time (colour, brightness, on/off state).
+
+> **Note:** During the first 30 seconds after boot, BOOT also serves as the ESP32-H2 ROM bootloader entry button. If you accidentally hold BOOT while pressing RST, the chip enters download mode instead of normal boot — just press RST again (without BOOT) to recover.
 
 ## Current state
 
@@ -295,9 +324,11 @@ The QR-code flow in HA is unreliable for DIY Matter devices:
 
 | Test | Expected |
 | ------ | ---------- |
-| Button short press | LED cycles white → blue → red → yellow → off |
-| Button short press (HA view) | HA tile updates colour/state in real time |
-| Button long press ≥5 s | Factory reset (NVS erased, BLE commissioning reopens) |
+| BOOT single press | LED cycles white → blue → red → yellow → off |
+| BOOT single press (HA view) | HA tile updates colour/state in real time |
+| BOOT double press | LED brightness steps 10→30→50→75→100%; HA slider updates |
+| BOOT hold ≥5 s | Factory reset (NVS erased, BLE commissioning reopens) |
+| RST press | Board reboots, light restores last state, stays commissioned |
 | Toggle on/off from HA | WS2812 on GPIO8 turns on/off |
 | Brightness slider | LED dims/brightens |
 | Colour picker | LED changes hue/saturation |
